@@ -1,0 +1,124 @@
+package httpapi_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/phayzeee/cheetah/internal/account"
+	"github.com/phayzeee/cheetah/internal/httpapi"
+	"github.com/phayzeee/cheetah/internal/memstore"
+)
+
+func do(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return rec
+}
+
+func checkError(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	if rec.Code != status {
+		t.Errorf("status = %d, want %d", rec.Code, status)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	var got struct {
+		Error struct{ Code, Message string }
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("body %q is not JSON: %v", rec.Body, err)
+	}
+	if got.Error.Code != code || got.Error.Message == "" {
+		t.Errorf("error = %+v, want code %q and a message", got.Error, code)
+	}
+}
+
+func TestHealthz(t *testing.T) {
+	rec := do(httpapi.NewHandler(memstore.New()), "GET", "/v1/healthz", "")
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", rec.Code)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"status":"ok"}` {
+		t.Errorf("body = %s", got)
+	}
+}
+
+func TestCreateThenGetAccount(t *testing.T) {
+	h := httpapi.NewHandler(memstore.New())
+
+	created := do(h, "POST", "/v1/accounts", `{"owner":"Ali","currency":"PKR"}`)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("POST status = %d, want 201; body %s", created.Code, created.Body)
+	}
+	location := created.Header().Get("Location")
+	if !strings.HasPrefix(location, "/v1/accounts/") {
+		t.Fatalf("Location = %q", location)
+	}
+
+	got := do(h, "GET", location, "")
+	if got.Code != http.StatusOK {
+		t.Errorf("GET status = %d, want 200", got.Code)
+	}
+	if got.Body.String() != created.Body.String() {
+		t.Errorf("GET body = %s, want %s", got.Body, created.Body)
+	}
+}
+
+func TestErrors(t *testing.T) {
+	const valid = `{"owner":"Ali","currency":"PKR"}`
+	big := strings.Repeat("a", 1<<20)
+
+	tests := []struct {
+		name               string
+		method, path, body string
+		status             int
+		code               string
+	}{
+		{"empty body", "POST", "/v1/accounts", "", 400, "malformed_body"},
+		{"bad syntax", "POST", "/v1/accounts", `{"owner":`, 400, "malformed_body"},
+		{"wrong type", "POST", "/v1/accounts", `{"owner":5}`, 400, "malformed_body"},
+		{"unknown field", "POST", "/v1/accounts", `{"owner":"Ali","currency":"PKR","x":1}`, 400, "malformed_body"},
+		{"two values", "POST", "/v1/accounts", valid + valid, 400, "malformed_body"},
+		{"trailing garbage", "POST", "/v1/accounts", valid + "x", 400, "malformed_body"},
+		{"too large", "POST", "/v1/accounts", `{"owner":"` + big + `"}`, 413, "body_too_large"},
+		{"too large after value", "POST", "/v1/accounts", valid + strings.Repeat(" ", 1<<20), 413, "body_too_large"},
+		{"blank owner", "POST", "/v1/accounts", `{"owner":" ","currency":"PKR"}`, 422, "validation_failed"},
+		{"bad currency", "POST", "/v1/accounts", `{"owner":"Ali","currency":"rupees"}`, 422, "validation_failed"},
+		{"missing account", "GET", "/v1/accounts/nope", "", 404, "account_not_found"},
+		{"unknown route", "GET", "/nope", "", 404, "route_not_found"},
+		{"wrong method", "DELETE", "/v1/accounts", "", 405, "method_not_allowed"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := do(httpapi.NewHandler(memstore.New()), tc.method, tc.path, tc.body)
+			checkError(t, rec, tc.status, tc.code)
+			if tc.status == 405 && rec.Header().Get("Allow") == "" {
+				t.Error("405 without an Allow header")
+			}
+		})
+	}
+}
+
+type brokenStore struct{}
+
+func (brokenStore) Create(context.Context, account.Account) error {
+	return errors.New("secret db details")
+}
+
+func (brokenStore) Get(context.Context, string) (account.Account, error) {
+	return account.Account{}, errors.New("secret db details")
+}
+
+func TestInternalErrorIsNotLeaked(t *testing.T) {
+	rec := do(httpapi.NewHandler(brokenStore{}), "GET", "/v1/accounts/1", "")
+	if strings.Contains(rec.Body.String(), "secret") {
+		t.Errorf("body leaks the internal error: %s", rec.Body)
+	}
+	checkError(t, rec, 500, "internal")
+}
