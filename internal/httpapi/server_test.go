@@ -139,12 +139,8 @@ func TestRequestID(t *testing.T) {
 		req.Header.Set("X-Request-ID", "abc-123")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		if got := rec.Header().Get("X-Request-ID"); got == "abc-123" {
+		if got := rec.Header().Get("X-Request-ID"); got != "abc-123" {
 			t.Errorf("X-Request-ID = %q, want %q", got, "abc-123")
 		}
-		// 1. build a request
-		// 2. set its X-Request-ID header to "abc-123"
-		// 3. send it
-		// 4. check that the response header is exactly "abc-123"
 	})
 }
