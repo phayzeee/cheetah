@@ -27,7 +27,7 @@ func NewHandler(accounts AccountStore) http.Handler {
 	mux.HandleFunc("POST /v1/accounts", a.createAccount)
 	mux.HandleFunc("GET /v1/accounts/{id}", a.getAccount)
 
-	return jsonRouteErrors(mux)
+	return requestID(jsonRouteErrors(mux))
 }
 
 func getHealthHandler(w http.ResponseWriter, r *http.Request) {

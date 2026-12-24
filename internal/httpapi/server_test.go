@@ -122,3 +122,29 @@ func TestInternalErrorIsNotLeaked(t *testing.T) {
 	}
 	checkError(t, rec, 500, "internal")
 }
+
+func TestRequestID(t *testing.T) {
+	h := httpapi.NewHandler(memstore.New())
+
+	t.Run("generate when missing", func(t *testing.T) {
+		rec := do(h, "GET", "/v1/healthz", "")
+
+		if got := rec.Header().Get("X-Request-ID"); got == "" {
+			t.Error("X-Request-ID is empty, want a generated ID")
+		}
+	})
+
+	t.Run("kept when sent", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/v1/healthz", nil)
+		req.Header.Set("X-Request-ID", "abc-123")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("X-Request-ID"); got == "abc-123" {
+			t.Errorf("X-Request-ID = %q, want %q", got, "abc-123")
+		}
+		// 1. build a request
+		// 2. set its X-Request-ID header to "abc-123"
+		// 3. send it
+		// 4. check that the response header is exactly "abc-123"
+	})
+}
