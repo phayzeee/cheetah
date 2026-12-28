@@ -71,7 +71,7 @@ func recoverPanic(logger *slog.Logger) func(http.Handler) http.Handler {
 					panic(v)
 				}
 				logger.Error("panic recovered", "panic", fmt.Sprint(v), "stack", string(debug.Stack()), "request_id", requestIDFrom(r.Context()))
-				writeJSON(w, http.StatusInternalServerError, errorResponse{Error: errorDetail{Code: "internal", Message: "internal server error"}})
+				writeJSON(w, r, logger, http.StatusInternalServerError, errorResponse{Error: errorDetail{Code: "internal", Message: "internal server error"}})
 			}()
 			next.ServeHTTP(w, r)
 		})

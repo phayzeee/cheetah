@@ -2,7 +2,7 @@ package httpapi
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 
 	"github.com/phayzeee/cheetah/internal/account"
@@ -24,7 +24,7 @@ type errorDetail struct {
 }
 
 // writeError is the only place where errors become HTTP statuses.
-func writeError(w http.ResponseWriter, err error) {
+func writeError(w http.ResponseWriter, r *http.Request, logger *slog.Logger, err error) {
 	var status int
 	var code string
 	message := err.Error()
@@ -49,17 +49,17 @@ func writeError(w http.ResponseWriter, err error) {
 		status, code = http.StatusMethodNotAllowed, "method_not_allowed"
 	default:
 		// Unknown errors may hold internal details: log them, don't send them.
-		log.Printf("internal error: %v", err)
+		logger.Error("internal error", "error", err, "request_id", requestIDFrom(r.Context()))
 		status, code = http.StatusInternalServerError, "internal"
 		message = "internal server error"
 	}
 
-	writeJSON(w, status, errorResponse{Error: errorDetail{Code: code, Message: message}})
+	writeJSON(w, r, logger, status, errorResponse{Error: errorDetail{Code: code, Message: message}})
 }
 
 // jsonRouteErrors replaces the mux's plain-text 404 and 405 replies with the
 // API's error format.
-func jsonRouteErrors(mux *http.ServeMux) http.Handler {
+func jsonRouteErrors(logger *slog.Logger, mux *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h, pattern := mux.Handler(r)
 		if pattern != "" {
@@ -73,10 +73,10 @@ func jsonRouteErrors(mux *http.ServeMux) http.Handler {
 
 		switch probe.status {
 		case http.StatusNotFound:
-			writeError(w, errRouteNotFound)
+			writeError(w, r, logger, errRouteNotFound)
 		case http.StatusMethodNotAllowed:
 			w.Header().Set("Allow", probe.header.Get("Allow"))
-			writeError(w, errMethodNotAllowed)
+			writeError(w, r, logger, errMethodNotAllowed)
 		default:
 			mux.ServeHTTP(w, r)
 		}

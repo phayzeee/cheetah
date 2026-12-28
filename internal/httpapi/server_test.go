@@ -127,6 +127,31 @@ func TestInternalErrorIsNotLeaked(t *testing.T) {
 	checkError(t, rec, 500, "internal")
 }
 
+func TestInternalErrorIsLogged(t *testing.T) {
+	var buf bytes.Buffer
+	h := httpapi.NewHandler(brokenStore{}, slog.New(slog.NewJSONHandler(&buf, nil)))
+
+	req := httptest.NewRequest("GET", "/v1/accounts/1", nil)
+	req.Header.Set("X-Request-ID", "abc-123")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	// The first line is the internal error, the second is the access log.
+	var got struct {
+		Level     string `json:"level"`
+		Error     string `json:"error"`
+		RequestID string `json:"request_id"`
+	}
+	if err := json.NewDecoder(&buf).Decode(&got); err != nil {
+		t.Fatalf("log is not JSON: %v", err)
+	}
+	if got.Level != "ERROR" || got.Error != "secret db details" {
+		t.Errorf("logged %s %q, want ERROR \"secret db details\"", got.Level, got.Error)
+	}
+	if got.RequestID != "abc-123" {
+		t.Errorf("request_id = %q, want %q", got.RequestID, "abc-123")
+	}
+}
+
 func TestRequestID(t *testing.T) {
 	h := httpapi.NewHandler(memstore.New(), discard)
 
