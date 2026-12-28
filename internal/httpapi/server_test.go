@@ -1,9 +1,11 @@
 package httpapi_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +15,8 @@ import (
 	"github.com/phayzeee/cheetah/internal/httpapi"
 	"github.com/phayzeee/cheetah/internal/memstore"
 )
+
+var discard = slog.New(slog.DiscardHandler)
 
 func do(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
@@ -40,7 +44,7 @@ func checkError(t *testing.T, rec *httptest.ResponseRecorder, status int, code s
 }
 
 func TestHealthz(t *testing.T) {
-	rec := do(httpapi.NewHandler(memstore.New()), "GET", "/v1/healthz", "")
+	rec := do(httpapi.NewHandler(memstore.New(), discard), "GET", "/v1/healthz", "")
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", rec.Code)
 	}
@@ -50,7 +54,7 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestCreateThenGetAccount(t *testing.T) {
-	h := httpapi.NewHandler(memstore.New())
+	h := httpapi.NewHandler(memstore.New(), discard)
 
 	created := do(h, "POST", "/v1/accounts", `{"owner":"Ali","currency":"PKR"}`)
 	if created.Code != http.StatusCreated {
@@ -96,7 +100,7 @@ func TestErrors(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := do(httpapi.NewHandler(memstore.New()), tc.method, tc.path, tc.body)
+			rec := do(httpapi.NewHandler(memstore.New(), discard), tc.method, tc.path, tc.body)
 			checkError(t, rec, tc.status, tc.code)
 			if tc.status == 405 && rec.Header().Get("Allow") == "" {
 				t.Error("405 without an Allow header")
@@ -116,7 +120,7 @@ func (brokenStore) Get(context.Context, string) (account.Account, error) {
 }
 
 func TestInternalErrorIsNotLeaked(t *testing.T) {
-	rec := do(httpapi.NewHandler(brokenStore{}), "GET", "/v1/accounts/1", "")
+	rec := do(httpapi.NewHandler(brokenStore{}, discard), "GET", "/v1/accounts/1", "")
 	if strings.Contains(rec.Body.String(), "secret") {
 		t.Errorf("body leaks the internal error: %s", rec.Body)
 	}
@@ -124,7 +128,7 @@ func TestInternalErrorIsNotLeaked(t *testing.T) {
 }
 
 func TestRequestID(t *testing.T) {
-	h := httpapi.NewHandler(memstore.New())
+	h := httpapi.NewHandler(memstore.New(), discard)
 
 	t.Run("generate when missing", func(t *testing.T) {
 		rec := do(h, "GET", "/v1/healthz", "")
@@ -143,4 +147,96 @@ func TestRequestID(t *testing.T) {
 			t.Errorf("X-Request-ID = %q, want %q", got, "abc-123")
 		}
 	})
+}
+
+func TestAccessLog(t *testing.T) {
+	var buf bytes.Buffer
+	h := httpapi.NewHandler(memstore.New(), slog.New(slog.NewJSONHandler(&buf, nil)))
+
+	req := httptest.NewRequest("GET", "/v1/accounts/nope", nil)
+	req.Header.Set("X-Request-ID", "abc-123")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	// Unmarshal also fails if there is more than one log line.
+	var got struct {
+		Method    string   `json:"method"`
+		Path      string   `json:"path"`
+		Status    int      `json:"status"`
+		Duration  *float64 `json:"duration_ms"`
+		RequestID string   `json:"request_id"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("log %q is not one JSON line: %v", buf.String(), err)
+	}
+	if got.Method != "GET" || got.Path != "/v1/accounts/nope" {
+		t.Errorf("logged %s %s, want GET /v1/accounts/nope", got.Method, got.Path)
+	}
+	if got.Status != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", got.Status)
+	}
+	if got.RequestID != "abc-123" {
+		t.Errorf("request_id = %q, want %q", got.RequestID, "abc-123")
+	}
+	if got.Duration == nil {
+		t.Error("duration_ms is missing")
+	}
+}
+
+type panicStore struct{}
+
+func (panicStore) Create(context.Context, account.Account) error { panic("boom") }
+func (panicStore) Get(context.Context, string) (account.Account, error) {
+	panic("boom")
+}
+
+func TestPanic(t *testing.T) {
+	var buf bytes.Buffer
+	h := httpapi.NewHandler(panicStore{}, slog.New(slog.NewJSONHandler(&buf, nil)))
+
+	req := httptest.NewRequest("GET", "/v1/accounts/1", nil)
+	req.Header.Set("X-Request-ID", "abc-123")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	checkError(t, rec, 500, "internal")
+
+	// The panic is logged first, then the access log line. Nothing else.
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d log lines, want 2:\n%s", len(lines), buf.String())
+	}
+
+	var panicLog struct {
+		Level     string `json:"level"`
+		Panic     string `json:"panic"`
+		Stack     string `json:"stack"`
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &panicLog); err != nil {
+		t.Fatalf("panic log is not JSON: %v", err)
+	}
+	if panicLog.Level != "ERROR" || panicLog.Panic != "boom" {
+		t.Errorf("logged %s %q, want ERROR \"boom\"", panicLog.Level, panicLog.Panic)
+	}
+	if !strings.Contains(panicLog.Stack, "panicStore") {
+		t.Errorf("stack does not show where the panic happened: %s", panicLog.Stack)
+	}
+	if panicLog.RequestID != "abc-123" {
+		t.Errorf("panic log request_id = %q, want %q", panicLog.RequestID, "abc-123")
+	}
+
+	var access struct {
+		Status    int    `json:"status"`
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &access); err != nil {
+		t.Fatalf("access log is not JSON: %v", err)
+	}
+	if access.Status != 500 || access.RequestID != "abc-123" {
+		t.Errorf("access log = %+v, want status 500 and request_id abc-123", access)
+	}
+
+	// The same handler still serves the next request.
+	if rec := do(h, "GET", "/v1/healthz", ""); rec.Code != http.StatusOK {
+		t.Errorf("request after the panic: status = %d, want 200", rec.Code)
+	}
 }

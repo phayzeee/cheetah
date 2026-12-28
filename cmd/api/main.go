@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -31,7 +32,8 @@ func run() error {
 	flag.Parse()
 
 	// Wire the store into the HTTP layer.
-	handler := httpapi.NewHandler(memstore.New())
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	handler := httpapi.NewHandler(memstore.New(), logger)
 
 	// Configure HTTP server.
 	server := &http.Server{

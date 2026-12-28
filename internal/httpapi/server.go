@@ -3,6 +3,7 @@ package httpapi
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 
 	"github.com/phayzeee/cheetah/internal/account"
@@ -19,7 +20,7 @@ type api struct {
 }
 
 // NewHandler returns the handler for the whole API.
-func NewHandler(accounts AccountStore) http.Handler {
+func NewHandler(accounts AccountStore, logger *slog.Logger) http.Handler {
 	a := &api{accounts: accounts}
 
 	mux := http.NewServeMux()
@@ -27,7 +28,7 @@ func NewHandler(accounts AccountStore) http.Handler {
 	mux.HandleFunc("POST /v1/accounts", a.createAccount)
 	mux.HandleFunc("GET /v1/accounts/{id}", a.getAccount)
 
-	return requestID(jsonRouteErrors(mux))
+	return requestID(accessLog(logger)(recoverPanic(logger)(jsonRouteErrors(mux))))
 }
 
 func getHealthHandler(w http.ResponseWriter, r *http.Request) {
