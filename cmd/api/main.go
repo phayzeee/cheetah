@@ -5,8 +5,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,96 +18,74 @@ import (
 	"github.com/phayzeee/cheetah/internal/memstore"
 )
 
+const shutdownTimeout = 10 * time.Second
+
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// Stop catching signals once shutdown starts, so a second Ctrl-C kills the process.
+	context.AfterFunc(ctx, stop)
 
-	err := run()
-
-	if err != nil {
-		log.Fatal(err)
+	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }
 
-func run() error {
+// run starts the API and blocks until ctx is cancelled or the server fails.
+func run(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("api", flag.ContinueOnError)
+	addr := fs.String("addr", ":4000", "HTTP listen address")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
 
-	addr := flag.String("addr", ":4000", "HTTP listen address")
-	flag.Parse()
+	logger := slog.New(slog.NewJSONHandler(stdout, nil))
 
-	// Wire the store into the HTTP layer.
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	handler := httpapi.NewHandler(memstore.New(), logger)
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return err
+	}
+	logger.Info("server started", "addr", ln.Addr().String())
 
-	// Configure HTTP server.
+	return serve(ctx, ln, httpapi.NewHandler(memstore.New(), logger), logger)
+}
+
+// serve handles requests on ln until ctx is cancelled, then lets the requests
+// already in progress finish. It closes ln.
+func serve(ctx context.Context, ln net.Listener, handler http.Handler, logger *slog.Logger) error {
 	server := &http.Server{
-		Addr:              *addr,
 		Handler:           handler,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
-	// Listen for termination signals.
-	ctx, stop := signal.NotifyContext(
-		context.Background(),
-		os.Interrupt,
-		syscall.SIGTERM,
-	)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(ln) }()
 
-	defer stop()
-
-	// Start server in a separate goroutine.
-	serverErrors := make(chan error, 1)
-
-	go func() {
-
-		log.Printf("Starting server on %s", *addr)
-
-		serverErrors <- server.ListenAndServe()
-	}()
-
-	// Wait for server failure or shutdown signal.
 	select {
-
-	case err := <-serverErrors:
-
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-
+	case err := <-serveErr:
 		return err
-
 	case <-ctx.Done():
-
-		log.Println("Shutting down server...")
-
-		shutdownCtx, cancel := context.WithTimeout(
-			context.Background(),
-			10*time.Second,
-		)
-
-		defer cancel()
-
-		err := server.Shutdown(shutdownCtx)
-
-		if err != nil {
-
-			_ = server.Close()
-
-			return fmt.Errorf(
-				"graceful shutdown failed: %w",
-				err,
-			)
-		}
-
-		// Wait for ListenAndServe to return.
-		err = <-serverErrors
-
-		if !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-
-		log.Println("Server stopped")
-
-		return nil
 	}
+
+	logger.Info("shutting down")
+
+	// ctx is already cancelled, so the timeout needs a fresh context.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		_ = server.Close()
+		return fmt.Errorf("graceful shutdown failed: %w", err)
+	}
+
+	logger.Info("server stopped")
+	return nil
 }
