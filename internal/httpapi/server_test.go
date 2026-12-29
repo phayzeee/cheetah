@@ -172,6 +172,50 @@ func TestRequestID(t *testing.T) {
 			t.Errorf("X-Request-ID = %q, want %q", got, "abc-123")
 		}
 	})
+
+	longest := strings.Repeat("a", 64)
+	tests := []struct {
+		name, id string
+		keep     bool
+	}{
+		{"all allowed characters", "azAZ09_-", true},
+		{"one character", "a", true},
+		{"longest", longest, true},
+		{"one too long", longest + "a", false},
+		{"huge", strings.Repeat("a", 500_000), false},
+		{"space", "abc 123", false},
+		{"newline", "abc\n", false},
+		{"quote", `abc"123`, false},
+		{"not ASCII", "abcé", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			h := httpapi.NewHandler(memstore.New(), slog.New(slog.NewJSONHandler(&buf, nil)))
+			req := httptest.NewRequest("GET", "/v1/healthz", nil)
+			req.Header.Set("X-Request-ID", tc.id)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			got := rec.Header().Get("X-Request-ID")
+			if kept := got == tc.id; kept != tc.keep {
+				t.Errorf("ID kept = %t, want %t", kept, tc.keep)
+			}
+			if got == "" || len(got) > 64 {
+				t.Errorf("X-Request-ID has length %d, want 1 to 64", len(got))
+			}
+
+			var access struct {
+				RequestID string `json:"request_id"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &access); err != nil {
+				t.Fatalf("access log is not one JSON line: %v", err)
+			}
+			if access.RequestID != got {
+				t.Error("access log and response header have different IDs")
+			}
+		})
+	}
 }
 
 func TestAccessLog(t *testing.T) {
